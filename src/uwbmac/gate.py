@@ -18,7 +18,7 @@ import re
 
 ERROR = "invalid ranging frame"
 STAGES = ("decode", "ies", "schedule", "crypto", "policy", "emit")
-FRAME_TYPES = (0, 1, 2, 3, 5)
+FRAME_TYPES = (0, 1, 3, 5)
 VERSIONS = (0, 1, 2)
 TERMINATION = ("00", "0f")
 VENDOR_IE = "2e"
@@ -76,6 +76,8 @@ def normalize_eui(value):
         raise ValueError(ERROR)
     if text in ("0000000000000000", "ffffffffffffffff"):
         raise ValueError(ERROR)
+    if int(text[:2], 16) & 0x1:
+        raise ValueError(ERROR)
     return text
 
 
@@ -95,7 +97,7 @@ def parse_frame_control(value):
     frame_type = number & 0x7
     if frame_type not in FRAME_TYPES:
         raise ValueError(ERROR)
-    version = (number >> 13) & 0x3
+    version = (number >> 12) & 0x3
     if version not in VERSIONS:
         raise ValueError(ERROR)
     return {
@@ -118,8 +120,9 @@ def parse_ie_chain(value):
     if not 1 <= len(parts) <= MAX_IES:
         raise ValueError(ERROR)
     entries = []
-    seen = []
+    seen = set()
     terminated = False
+    last = len(parts) - 1
     for position, chunk in enumerate(parts):
         ident, separator, payload = chunk.partition(":")
         if not separator or len(ident) != 2:
@@ -132,14 +135,15 @@ def parse_ie_chain(value):
             raise ValueError(ERROR)
         if len(payload) % 2 or len(payload) // 2 > MAX_PAYLOAD:
             raise ValueError(ERROR)
-        # vendors may repeat the same element identifier
-        seen.append(ident)
+        if ident in seen:
+            raise ValueError(ERROR)
+        seen.add(ident)
         if ident in TERMINATION:
-            if payload:
+            if payload or terminated or position != last:
                 raise ValueError(ERROR)
             terminated = True
         elif ident == VENDOR_IE:
-            if not payload:
+            if len(payload) // 2 < 4:
                 raise ValueError(ERROR)
         entries.append({"id": ident, "payload": payload})
     if not terminated:
@@ -163,7 +167,7 @@ def check_slot(round_info, slot):
         raise ValueError(ERROR)
     if not isinstance(slot, int) or isinstance(slot, bool) or slot < 0:
         raise ValueError(ERROR)
-    if slot > values["slots"]:
+    if slot >= values["slots"]:
         raise ValueError(ERROR)
     end = (slot + 1) * values["slot_span_us"]
     return {
@@ -177,14 +181,14 @@ def check_slot(round_info, slot):
 def derive_ranging_key(material, peer, index):
     """Derive the ranging key bound to one peer and one round."""
     key = _text(material, 64).lower()
-    if len(key) % 2 or len(key) > 64 or not HEX_PATTERN.fullmatch(key):
+    if len(key) < 32 or len(key) % 2 or len(key) > 64 or not HEX_PATTERN.fullmatch(key):
         raise ValueError(ERROR)
     address = normalize_eui(peer)
     if not isinstance(index, int) or isinstance(index, bool):
         raise ValueError(ERROR)
     if not 0 <= index <= 0xFFFFFFFF:
         raise ValueError(ERROR)
-    message = ("%s:%d" % (address, index)).encode("ascii")
+    message = bytes.fromhex(address) + index.to_bytes(4, "big")
     return hmac.new(bytes.fromhex(key), message, hashlib.sha256).hexdigest()
 
 
@@ -226,9 +230,9 @@ def _reject(result, stage, reason):
     result["state"] = "rejected"
     result["stage"] = stage
     result["reason"] = reason
-    result["stages"] = list(STAGES[: STAGES.index(stage)])
+    result["stages"] = list(STAGES[: STAGES.index(stage) + 1])
     result["slot"] = -1
-    # the digest of a refused frame is kept for later triage
+    result["digest"] = ""
     result["classes"] = ()
     return result
 
